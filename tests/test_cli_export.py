@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
 import pytest
 
 from qqexport import cli, config, selection
 from qqexport.export import orchestrator
 from qqexport.export.pdf import PdfResult
 from qqexport.export.session import ExportSource
-from qqexport.qq import contacts, media
+from qqexport.qq import contacts, media, messages
 from tests.helpers import synth_db as sd
 
 
@@ -60,18 +61,18 @@ def exported_folder(tmp_path):
 def test_multiformat_dates_and_ids_share_gui_snapshot(source, tmp_path, monkeypatch):
     pdf_html = []
     queries = []
-    original = source.iter_messages
+    original = source.iter_selected_messages
 
-    def read(chat_id):
+    def read(chat_id, **filters):
         queries.append(chat_id)
-        return original(chat_id)
+        return original(chat_id, **filters)
 
     def pdf(html_path, out_pdf, **kw):
         pdf_html.append(html_path.read_text(encoding="utf-8"))
         out_pdf.write_bytes(b"%PDF-1.4 synthetic")
         return PdfResult(out_pdf)
 
-    monkeypatch.setattr(source, "iter_messages", read)
+    monkeypatch.setattr(source, "iter_selected_messages", read)
     monkeypatch.setattr(orchestrator.pdf_mod, "write_pdf", pdf)
     argv = ["export", "--chat", "c2c:u_a", "--format", " TXT,html,pdf,txt ",
             "--start", "2026-11-05", "--end", "2026-11-05",
@@ -90,6 +91,57 @@ def test_multiformat_dates_and_ids_share_gui_snapshot(source, tmp_path, monkeypa
             assert f"synthetic-message-{i}" not in text
     assert queries == ["c2c:u_a"]
     assert source.closed_calls == [True]
+
+
+def test_structured_export_skips_parsing_outside_selection(source, tmp_path, monkeypatch):
+    original = messages.parse_message
+    parsed = []
+
+    def track(row, context):
+        result = original(row, context)
+        parsed.append(result.msg_id)
+        return result
+
+    monkeypatch.setattr(messages, "parse_message", track)
+    args = ["export", "--chat", "c2c:u_a", "--format", "json,txt",
+            "--start", "2026-11-05", "--end", "2026-11-05", "--message-id", "4",
+            "--out", str(tmp_path / "out")]
+    assert cli.main(args) == 0
+    assert parsed == [4]
+    folder = exported_folder(tmp_path)
+    assert {p.name for p in folder.iterdir()} == {"chat.json", "chat.txt"}
+    result = json.loads((folder / "chat.json").read_text(encoding="utf-8"))
+    assert result["schema_version"] == 1
+    assert result["chat"]["id"] == "c2c:u_a"
+    exported, = result["messages"]
+    assert exported["id"] == "4"
+    assert exported["segments"] == [{"type": "text", "text": "synthetic-message-4"}]
+
+
+def test_structured_export_keeps_portable_media_and_nested_quotes(tmp_path):
+    from qqexport.export.model import MediaRef, Message, Segment
+    from qqexport.export.session import ChatInfo
+    from qqexport.export.structured import write_json
+
+    local = tmp_path / "private-cache.bin"
+    local.write_bytes(b"synthetic attachment")
+    info = ChatInfo("group:1", "group", "1", "1", "测试群", None, 1, 0, 0)
+    quoted = Message(2**60, 1, None, "2", "乙", False, [Segment("file", media=MediaRef(
+        "file", source=local, filename=r"C:\private\附件.bin", missing=False))])
+    message = Message(4, 2, None, "3", "甲", True, [Segment("reply", quoted=quoted),
+        Segment("image", media=MediaRef("image", remote_url="https://example.com/private"))])
+    destination = tmp_path / "output"
+    destination.mkdir()
+
+    assert write_json(info, [message], destination) == (1, 1, len(local.read_bytes()))
+    raw = (destination / "chat.json").read_text(encoding="utf-8")
+    assert "private" not in raw and "https://" not in raw
+    reply, image = json.loads(raw)["messages"][0]["segments"]
+    assert reply["quoted"]["id"] == str(2**60)
+    asset = reply["quoted"]["segments"][0]["media"]
+    assert asset["filename"] == "附件.bin"
+    assert (destination / asset["path"]).read_bytes() == b"synthetic attachment"
+    assert image["media"]["missing"] and image["media"]["path"] is None
 
 
 @pytest.mark.parametrize(("extra", "expected"), [

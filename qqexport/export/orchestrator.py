@@ -3,6 +3,7 @@
 - txt：只写 chat.txt（无媒体、无报告、无 contacts）
 - html：chat.html + media/（只含被引用媒体）
 - pdf：只写 chat.pdf（图片由 Edge 嵌入，临时 html/media 用完即删）
+- json：chat.json + json-media/（结构化消息及可用媒体）
 """
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ from qqexport.export.cancel import ExportCancelled, check_cancel
 from qqexport.export.session import ChatInfo, ExportSource
 
 ROOT_FOLDER = "QQ聊天记录导出"
-_FORMATS = {"txt", "html", "pdf"}
+_FORMATS = {"txt", "html", "pdf", "json"}
 _PDF_MESSAGE_LIMIT = 30_000
 _PDF_HTML_LIMIT = 128 * 1024 * 1024
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -340,7 +341,13 @@ def export_chats(source: ExportSource, chat_ids: list[str],
             report.warnings.append(f"未找到会话 {chat_id}")
             continue
         messages = []
-        for message in source.iter_messages(chat_id):
+        select = getattr(source, "iter_selected_messages", None)
+        if select and any(value is not None for value in (opts.start_ts, opts.end_ts, opts.message_ids)):
+            records = select(chat_id, start_ts=opts.start_ts, end_ts=opts.end_ts,
+                             message_ids=opts.message_ids, cancel=opts.cancel)
+        else:
+            records = source.iter_messages(chat_id)
+        for message in records:
             check_cancel(opts.cancel)
             if message.is_system:
                 continue
@@ -351,8 +358,6 @@ def export_chats(source: ExportSource, chat_ids: list[str],
             if opts.end_ts is not None and message.ts > opts.end_ts:
                 continue
             messages.append(message)
-        messages = _expand_markdown_images(
-            messages, fetch=opts.allow_network and bool(formats & {"html", "pdf"}))
         refs = [s.media for m in messages for s in m.segments if s.media is not None]
         final = root / folder_name(info)
         work = root / f".tmp-{os.getpid()}-{time.time_ns()}"
@@ -362,12 +367,32 @@ def export_chats(source: ExportSource, chat_ids: list[str],
         pdf_error = None
         try:
             work.mkdir(parents=True)
-            if formats == {"txt"}:
+            json_missing = 0
+            if "json" in formats:
+                from qqexport.export import structured
+                from qqexport.export.serde import SnapshotError
+
+                try:
+                    found, json_missing, size = structured.write_json(info, messages, work, cancel=opts.cancel)
+                    if not formats & {"html", "pdf"}:
+                        report.media_referenced += found + json_missing
+                        report.media_found += found
+                        report.media_missing += json_missing
+                        report.media_bytes += size
+                except (OSError, ValueError, SnapshotError) as exc:
+                    (work / "chat.json").unlink(missing_ok=True)
+                    shutil.rmtree(work / "json-media", ignore_errors=True)
+                    report.warnings.append(f"{chat_id}: JSON ({type(exc).__name__})")
+            if formats - {"json"}:
+                messages = _expand_markdown_images(
+                    messages, fetch=opts.allow_network and bool(formats & {"html", "pdf"}))
+                refs = [s.media for m in messages for s in m.segments if s.media is not None]
+            if formats - {"json"} == {"txt"}:
                 chat = Chat(kind=info.kind, peer_id=info.peer, title=info.title,
                             subtitle=info.subtitle, messages=messages)
                 txt_mod.write_txt(chat, work / "chat.txt",
                                   txt_mod.TxtOptions(encoding=opts.encoding,cancel=opts.cancel))
-            else:
+            elif formats & {"html", "pdf"}:
                 keep_html = "html" in formats
                 rel: dict[Path, str] = {}
                 report.media_referenced += len(refs)
@@ -427,7 +452,7 @@ def export_chats(source: ExportSource, chat_ids: list[str],
                 reasons = []
                 if unknown_content:
                     reasons.append("含未解析消息，已保留类型占位")
-                if missing_media and ext in {"html", "pdf"}:
+                if (missing_media and ext in {"html", "pdf"}) or (ext == "json" and json_missing):
                     reasons.append("部分媒体未缓存，已保留缺失提示")
                 outcomes[ext] = {"status": "degraded" if reasons else "written", "reason": " · ".join(reasons)}
             else:

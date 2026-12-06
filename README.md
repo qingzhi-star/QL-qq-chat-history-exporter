@@ -93,6 +93,19 @@ QQ聊天记录导出/
 
 图片可内嵌至 HTML/PDF；文件、音频和视频按实际可用情况保存为独立副本。请整体保管 HTML 及其附件目录。
 
+### 结构化 JSON 导出
+
+从源码运行时，可以用下面的命令将单个会话导出为 UTF-8 JSON。会话 ID 可用 `python -m qqexport list` 查询。已有 `.qqarchive` 可在离线状态导出。
+
+```powershell
+python -m qqexport export --chat group:123456 --format json --out .\exports
+python -m qqexport archive export .\聊天归档.qqarchive --format json --out .\archive-exports
+```
+
+`chat.json` 保留消息顺序、发送者、Unix 时间戳、分段内容和引用，消息 ID 使用字符串保存。可用媒体保存到同一会话目录的 `json-media/`，用相对路径引用。缺失媒体标记为 `missing`。迁移时请一并复制 JSON 和媒体目录。
+
+向同一位置重新导出同一会话时，本次产物会替换之前的会话导出目录。若要同时保留多种格式，可一次指定 `--format json,html`，也可以另选输出位置。
+
 ## 离线使用
 
 **QQ 不在线、电脑没有网络，并不妨碍解密运算；前提是本机已有该数据库对应的有效口令和数据文件。**

@@ -153,6 +153,10 @@ class ExportSource:
             con.close()
 
     def iter_messages(self, chat_id: str):
+        yield from self.iter_selected_messages(chat_id)
+
+    def iter_selected_messages(self, chat_id: str, *, start_ts=None, end_ts=None,
+                               message_ids=None, cancel=None):
         kind, peer = chat_id.split(":", 1)
         ctx = messages.ParseContext(
             account_uin=self.ctx.account_uin,
@@ -163,6 +167,8 @@ class ExportSource:
             resolve_uin=self.contacts.uin_of)
         con = sqlite3.connect(self.msg_db.resolve().as_uri() + "?mode=ro", uri=True)
         try:
-            yield from messages.iter_messages(con, kind, peer, ctx)
+            yield from messages.iter_messages(con, kind, peer, ctx, start_ts=start_ts,
+                                              end_ts=end_ts, message_ids=message_ids,
+                                              cancel=cancel)
         finally:
             con.close()

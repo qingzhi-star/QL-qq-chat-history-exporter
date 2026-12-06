@@ -355,6 +355,20 @@ def parse_message(row: dict[str, object], ctx: ParseContext) -> Message:
 
 
 def iter_messages(con: sqlite3.Connection, kind: str, peer: str,
-                  ctx: ParseContext):
+                  ctx: ParseContext, *, start_ts=None, end_ts=None,
+                  message_ids=None, cancel=None):
+    if start_ts is None and end_ts is None and message_ids is None:
+        for row in tables.iter_chat_rows(con, kind, peer):
+            yield parse_message(row, ctx)
+        return
+
+    from qqexport.export.cancel import check_cancel
+
     for row in tables.iter_chat_rows(con, kind, peer):
+        check_cancel(cancel)
+        ts = _as_int(row.get(mm.COL_TIMESTAMP))
+        if (start_ts is not None and ts < start_ts) or (end_ts is not None and ts > end_ts):
+            continue
+        if message_ids is not None and _as_int(row.get(mm.COL_MSG_ID)) not in message_ids:
+            continue
         yield parse_message(row, ctx)

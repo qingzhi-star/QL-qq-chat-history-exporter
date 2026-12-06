@@ -47,10 +47,11 @@ def _add_account_args(p: argparse.ArgumentParser) -> None:
                    help="目标 QQ 号（发现多个账号时必须显式指定）")
 
 
-def _parse_formats(text: str) -> str:
+def _parse_formats(text: str, *, structured: bool = False) -> str:
     formats = [f.strip().lower() for f in text.split(",")]
-    if any(f not in {"txt", "html", "pdf"} for f in formats):
-        raise argparse.ArgumentTypeError("格式应为 txt/html/pdf，多个用逗号分隔")
+    allowed = ("txt", "html", "pdf", "json") if structured else ("txt", "html", "pdf")
+    if any(f not in allowed for f in formats):
+        raise argparse.ArgumentTypeError(f"格式应为 {'/'.join(allowed)}，多个用逗号分隔")
     return ",".join(formats)
 
 
@@ -152,16 +153,16 @@ def build_parser() -> argparse.ArgumentParser:
     offline = arcsub.add_parser("export")
     offline.add_argument("path",type=Path)
     offline.add_argument("--out",type=Path,required=True)
-    offline.add_argument("--format",type=_parse_formats,default="html")
+    offline.add_argument("--format",type=lambda value: _parse_formats(value, structured=True),default="html")
 
-    exp = sub.add_parser("export", help="导出会话为 txt/html/pdf")
+    exp = sub.add_parser("export", help="导出会话为 txt/html/pdf/json")
     _add_account_args(exp)
     target = exp.add_mutually_exclusive_group(required=True)
     target.add_argument("--chat", action="append", default=[],
                         help="会话 ID（可重复），如 c2c:u_xxx / group:123")
     target.add_argument("--all", action="store_true", help="导出全部会话")
-    exp.add_argument("--format", default="html", type=_parse_formats,
-                     help="txt / html / pdf，多个用逗号分隔（默认 html）")
+    exp.add_argument("--format", default="html", type=lambda value: _parse_formats(value, structured=True),
+                     help="txt / html / pdf / json，多个用逗号分隔（默认 html）")
     exp.add_argument("--start", type=_parse_date, default=None,
                      help="开始日期 YYYY-MM-DD（含本地当天，不指定则不限）")
     exp.add_argument("--end", type=lambda s: _parse_date(s, end=True), default=None,
@@ -372,7 +373,9 @@ def _cmd_export(args) -> int:
         print(rep.to_text())
         for d in rep.exported_dirs:
             print(f"已导出：{d}")
-        return (EXIT_OK if rep.chats_exported == len(chat_ids) and not rep.pdf_error
+        json_failed = any(outcomes.get("json", {}).get("status") == "failed"
+                          for outcomes in rep.format_results.values())
+        return (EXIT_OK if rep.chats_exported == len(chat_ids) and not rep.pdf_error and not json_failed
                 else EXIT_FAIL)
     except Exception as exc:
         print(f"错误：导出失败（{type(exc).__name__}）", file=sys.stderr)
@@ -473,7 +476,9 @@ def _cmd_archive(args):
                 report = orchestrator.export_chats(source,[i.chat_id for i in source.chats()],
                     orchestrator.ExportOptions(formats=set(args.format.split(",")),out_base=args.out))
                 print(report.to_text())
-                if report.pdf_error or report.chats_exported!=report.chats_requested:
+                json_failed = any(outcomes.get("json", {}).get("status") == "failed"
+                                  for outcomes in report.format_results.values())
+                if report.pdf_error or json_failed or report.chats_exported!=report.chats_requested:
                     return EXIT_FAIL
         return EXIT_OK
     except Exception as exc:
