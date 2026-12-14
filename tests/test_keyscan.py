@@ -549,3 +549,74 @@ def test_source_never_requests_write_access_flag():
     src = Path(inspect.getfile(ks)).read_text(encoding="utf-8")
     assert "0x0020" not in src          # PROCESS_VM_WRITE
     assert "0x0008" not in src          # PROCESS_VM_OPERATION
+
+
+# ---------- 多线程批量验证 ----------
+
+def _make_many_candidates(count: int) -> tuple[bytes, list[bytes]]:
+    cands = [f"KeyCand_{i:08d}".encode("ascii") for i in range(count)]
+    blob = b"".join(wrap(c) for c in cands)
+    return blob, cands
+
+
+def test_scan_parallel_batch_finds_match_and_stops_before_next_region():
+    blob, cands = _make_many_candidates(ks.PARALLEL_MIN_CANDIDATES + 8)
+    target = cands[-3]
+    reader = FakeReader([(0x1000, len(blob)), (0x2000, len(blob))],
+                        {0x1000: blob, 0x2000: blob})
+    got = ks.scan_with_reader(reader, lambda c: c == target,
+                              timeout_s=None, workers=4)
+    assert got == target
+    assert reader.read_calls == [(0x1000, len(blob))]
+    assert reader.closed
+
+
+def test_scan_parallel_batch_dedupes_across_regions():
+    import threading
+    blob, cands = _make_many_candidates(ks.PARALLEL_MIN_CANDIDATES + 4)
+    lock = threading.Lock()
+    seen_calls: list[bytes] = []
+
+    def verify(c):
+        with lock:
+            seen_calls.append(c)
+        return False
+
+    reader = FakeReader([(0x1000, len(blob)), (0x2000, len(blob))],
+                        {0x1000: blob, 0x2000: blob})
+    assert ks.scan_with_reader(reader, verify, timeout_s=None, workers=4) is None
+    assert sorted(seen_calls) == sorted(cands)
+    assert len(seen_calls) == len(cands)
+
+
+def test_scan_parallel_batch_propagates_verify_error_and_closes_reader():
+    blob, cands = _make_many_candidates(ks.PARALLEL_MIN_CANDIDATES + 4)
+    boom_cand = cands[len(cands) // 2]
+    reader = FakeReader([(0x1000, len(blob))], {0x1000: blob})
+
+    def verify(c):
+        if c == boom_cand:
+            raise RuntimeError("parallel verify boom")
+        return False
+
+    with pytest.raises(RuntimeError, match="parallel verify boom"):
+        ks.scan_with_reader(reader, verify, timeout_s=None, workers=4)
+    assert reader.closed
+
+
+def test_scan_parallel_batch_respects_deadline():
+    blob, _ = _make_many_candidates(ks.PARALLEL_MIN_CANDIDATES + 10)
+    calls = 0
+
+    def verify(c):
+        nonlocal calls
+        calls += 1
+        return False
+
+    reader = FakeReader([(0x1000, len(blob))], {0x1000: blob})
+    # 立即过期的时钟：deadline = 0.0 + 1.0 = 1.0，后续 clock() 返回 10.0 > 1.0
+    ticks = iter([0.0, 0.0])
+    clock = lambda: next(ticks, 10.0)
+    assert ks.scan_with_reader(reader, verify, timeout_s=1.0, clock=clock, workers=4) is None
+    assert calls == 0
+    assert reader.closed

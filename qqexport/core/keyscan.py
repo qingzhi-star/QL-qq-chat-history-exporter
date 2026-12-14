@@ -22,9 +22,11 @@ VirtualQueryEx、ReadProcessMemory、CloseHandle。不注入 DLL、不附加调�
 """
 from __future__ import annotations
 
+import concurrent.futures
 import ctypes
 import os
 import re
+import threading
 import time
 from ctypes import wintypes
 from typing import Callable, Iterator, Protocol
@@ -42,6 +44,8 @@ KEY_LENGTHS = (32, 16)
 ACCESS_DENIED_WINERRORS = frozenset({5, 1314})
 QQ_PROCESS_NAMES = ("QQ.exe", "QQEX.exe")
 DEFAULT_TIMEOUT_S = 120.0
+MAX_DEFAULT_WORKERS = 8
+PARALLEL_MIN_CANDIDATES = 16
 TH32CS_SNAPPROCESS = 0x00000002
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 # x64 用户地址空间上界。到顶仍无结果时正常结束枚举。
@@ -88,21 +92,83 @@ class MemoryReader(Protocol):
     def close(self) -> None: ...
 
 
+def _default_workers() -> int:
+    return max(1, min(MAX_DEFAULT_WORKERS, os.cpu_count() or 1))
+
+
+def _verify_batch_parallel(
+    executor: concurrent.futures.ThreadPoolExecutor,
+    candidates: list[bytes],
+    verify: Callable[[bytes], bool],
+    *,
+    workers: int,
+    deadline: float | None,
+    clock: Callable[[], float],
+) -> bytes | None:
+    """并发验证一批候选；任一线程命中或超时后其余线程提前退出。
+
+    OpenSSL 的 PBKDF2-HMAC（hashlib.pbkdf2_hmac）在 C 层释放 GIL，
+    多核环境下多线程验证可显著降低多进程扫描触发 120s 超时的概率。
+    """
+    stop = threading.Event()
+    chunk_size = max(1, (len(candidates) + workers * 4 - 1) // (workers * 4))
+    chunks = [candidates[i:i + chunk_size]
+              for i in range(0, len(candidates), chunk_size)]
+
+    def _run_chunk(chunk: list[bytes]) -> bytes | None:
+        for cand in chunk:
+            if stop.is_set():
+                return None
+            if deadline is not None and clock() > deadline:
+                stop.set()
+                return None
+            try:
+                if verify(cand):
+                    stop.set()
+                    return cand
+            except BaseException:
+                stop.set()
+                raise
+        return None
+
+    futures = [executor.submit(_run_chunk, chunk) for chunk in chunks]
+    hit: bytes | None = None
+    first_exc: BaseException | None = None
+    for fut in futures:
+        try:
+            res = fut.result()
+        except BaseException as exc:
+            if first_exc is None:
+                first_exc = exc
+            stop.set()
+            continue
+        if res is not None and hit is None:
+            hit = res
+    if first_exc is not None:
+        raise first_exc
+    return hit
+
+
 def scan_with_reader(reader: MemoryReader, verify: Callable[[bytes], bool], *,
                      timeout_s: float | None = DEFAULT_TIMEOUT_S,
                      clock: Callable[[], float] = time.monotonic,
-                     seen: set[bytes] | None = None) -> bytes | None:
+                     seen: set[bytes] | None = None,
+                     workers: int | None = None) -> bytes | None:
     """遍历 reader 的区域，返回首个通过 verify 的候选。
 
     超时覆盖整个扫描过程：进入新区域前与**每次验证候选前**都检查。
     跨区域去重由调用方传入的 `seen` 保证；scan_key 用它跨进程共享，
     避免同一候选在每个 QQ 进程里被重复验证（每次验证都要跑 PBKDF2，
     本机 8 个进程合计 ~5 GB 内存时这是决定性的性能差异）。
-    无论命中、超时还是异常，reader 都会被关闭。
+    单区域新候选达到 `PARALLEL_MIN_CANDIDATES` 且 `workers > 1` 时，
+    使用线程池并发执行 `verify`（OpenSSL PBKDF2 释放 GIL）。
+    无论命中、超时还是异常，reader 与线程池都会被关闭。
     """
     deadline = None if timeout_s is None else clock() + timeout_s
     if seen is None:
         seen = set()
+    effective_workers = _default_workers() if workers is None else max(1, workers)
+    executor: concurrent.futures.ThreadPoolExecutor | None = None
     try:
         for base, size in reader.regions():
             if deadline is not None and clock() > deadline:
@@ -112,15 +178,37 @@ def scan_with_reader(reader: MemoryReader, verify: Callable[[bytes], bool], *,
             blob = reader.read(base, size)
             if not blob:
                 continue
+            new_cands: list[bytes] = []
             for cand in find_key_candidates(blob):
                 if cand in seen:
                     continue
                 seen.add(cand)
+                new_cands.append(cand)
+            if not new_cands:
+                continue
+            if effective_workers > 1 and len(new_cands) >= PARALLEL_MIN_CANDIDATES:
+                if executor is None:
+                    executor = concurrent.futures.ThreadPoolExecutor(
+                        max_workers=effective_workers)
+                hit = _verify_batch_parallel(
+                    executor, new_cands, verify,
+                    workers=effective_workers,
+                    deadline=deadline,
+                    clock=clock,
+                )
+                if hit is not None:
+                    return hit
                 if deadline is not None and clock() > deadline:
                     return None
-                if verify(cand):
-                    return cand
+            else:
+                for cand in new_cands:
+                    if deadline is not None and clock() > deadline:
+                        return None
+                    if verify(cand):
+                        return cand
     finally:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         reader.close()
     return None
 
@@ -288,7 +376,8 @@ def find_qq_pids(names: tuple[str, ...] = QQ_PROCESS_NAMES) -> list[int]:
 
 
 def scan_key(verify: Callable[[bytes], bool], *,
-             timeout_s: float | None = DEFAULT_TIMEOUT_S) -> bytes | None:
+             timeout_s: float | None = DEFAULT_TIMEOUT_S,
+             workers: int | None = None) -> bytes | None:
     """遍历所有 QQ 进程做被动扫描，返回首个通过 verify 的候选。
 
     每次打开进程只用只读权限。单进程失败（进程已退出、权限被拒）跳过并继续；
@@ -308,7 +397,8 @@ def scan_key(verify: Callable[[bytes], bool], *,
                 return None
         try:
             reader = Win32ProcessReader(pid)
-            got = scan_with_reader(reader, verify, timeout_s=remain, seen=seen)
+            got = scan_with_reader(reader, verify, timeout_s=remain, seen=seen,
+                                   workers=workers)
         except ProcessAccessDenied:
             denied = True
             continue
